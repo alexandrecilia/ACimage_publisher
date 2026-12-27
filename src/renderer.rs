@@ -16,6 +16,90 @@ fn get_font() -> &'static FontArc {
     FONT.get_or_init(|| FontArc::try_from_slice(FONT_BYTES).expect("Police NotoSans invalide"))
 }
 
+/// Ouvre une image depuis le disque (JPEG, PNG, WebP, et HEIC/HEIF sous Windows via WIC/WinRT).
+pub fn open_image(path: &str) -> Result<DynamicImage, String> {
+    if let Ok(img) = image::open(path) {
+        return Ok(img);
+    }
+
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+
+    if matches!(ext.as_str(), "heic" | "heif") {
+        return decode_heic_via_windows(path);
+    }
+
+    image::open(path).map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "windows")]
+fn decode_heic_via_windows(path: &str) -> Result<DynamicImage, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let clean_path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let tmp_png = std::env::temp_dir().join(format!(
+        "acimage_heic_{}.png",
+        uuid::Uuid::new_v4()
+    ));
+    let tmp_str = tmp_png.to_string_lossy().to_string();
+
+    // Décodage via PresentationCore / WIC (utilise « Microsoft HEIF Decoder » nativement,
+    // synchrone et compatible 8-bit / 10-bit / HDR via conversion en Bgra32).
+    let ps_script = r#"
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName PresentationCore
+$uri = New-Object System.Uri($env:AC_HEIC_SRC)
+$decoder = [System.Windows.Media.Imaging.BitmapDecoder]::Create(
+    $uri,
+    [System.Windows.Media.Imaging.BitmapCreateOptions]::PreservePixelFormat,
+    [System.Windows.Media.Imaging.BitmapCacheOption]::OnLoad
+)
+$frame = $decoder.Frames[0]
+$converted = New-Object System.Windows.Media.Imaging.FormatConvertedBitmap
+$converted.BeginInit()
+$converted.Source = $frame
+$converted.DestinationFormat = [System.Windows.Media.PixelFormats]::Bgra32
+$converted.EndInit()
+$encoder = New-Object System.Windows.Media.Imaging.PngBitmapEncoder
+$encoder.Frames.Add([System.Windows.Media.Imaging.BitmapFrame]::Create($converted))
+$fs = [System.IO.File]::Open($env:AC_HEIC_DST, [System.IO.FileMode]::Create)
+try { $encoder.Save($fs) } finally { $fs.Close() }
+"#;
+
+    let status = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_script])
+        .env("AC_HEIC_SRC", clean_path)
+        .env("AC_HEIC_DST", &tmp_str)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+
+    let result = match status {
+        Ok(out) if out.status.success() && tmp_png.exists() => {
+            image::open(&tmp_png).map_err(|e| format!("Lecture PNG temporaire HEIC : {}", e))
+        }
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            Err(format!(
+                "Impossible de décoder le fichier HEIC (vérifiez que « HEIF Image Extensions » est installé sur Windows). {}",
+                err
+            ))
+        }
+        Err(e) => Err(format!("Impossible de lancer le décodeur HEIC : {}", e)),
+    };
+
+    let _ = std::fs::remove_file(&tmp_png);
+    result
+}
+
+#[cfg(not(target_os = "windows"))]
+fn decode_heic_via_windows(_path: &str) -> Result<DynamicImage, String> {
+    Err("Le décodage HEIC natif n'est disponible que sous Windows.".to_string())
+}
+
 /// Cache mémoire des images décodées pour éviter de relire le disque à chaque rendu.
 #[derive(Default)]
 pub struct RenderCache {
@@ -48,7 +132,7 @@ impl RenderCache {
             || self.preview_base_max_px < max_px;
 
         if needs_reload {
-            let src_img = image::open(path).ok()?;
+            let src_img = open_image(path).ok()?;
             let (src_w, src_h) = src_img.dimensions();
             let src_rgba = src_img.to_rgba8();
             let scale = if src_w >= src_h {
@@ -331,7 +415,7 @@ pub fn render_composition(
     fast: bool,
 ) -> Option<RenderedComposition> {
     let source_path = project.active_image_path.as_ref()?;
-    let src_img = image::open(source_path).ok()?;
+    let src_img = open_image(source_path).ok()?;
     let (src_w, src_h) = src_img.dimensions();
 
     let (origin_x, origin_y, crop_w, crop_h) = if project.crop.enabled {
@@ -397,7 +481,7 @@ pub fn render_live_preview_cached(
         };
         (sw, sh, img)
     } else {
-        let src_img = image::open(&source_path).ok()?;
+        let src_img = open_image(&source_path).ok()?;
         let (sw, sh) = src_img.dimensions();
         let scale = if sw >= sh {
             max_px as f32 / sw as f32

@@ -51,9 +51,9 @@ fn encode_image(
     Ok(buf.into_inner())
 }
 
-/// Supprime toutes les métadonnées EXIF/XMP/IPTC du buffer JPEG.
-/// On reconstruit un JPEG minimal en recopiant uniquement
-/// les marqueurs SOI, DQT, SOF, DHT, SOS et EOI.
+/// Supprime toutes les métadonnées EXIF/XMP/IPTC/ICC/COM du buffer JPEG.
+/// On reconstruit un JPEG minimal en conservant uniquement SOI, APP0 (JFIF),
+/// DQT, SOF, DHT, DRI, SOS et EOI.
 fn strip_exif_jpeg(data: Vec<u8>) -> Vec<u8> {
     if data.len() < 2 || data[0] != 0xFF || data[1] != 0xD8 {
         return data;
@@ -79,25 +79,26 @@ fn strip_exif_jpeg(data: Vec<u8>) -> Vec<u8> {
                 out.extend_from_slice(&data[pos..]);
                 break;
             }
-            // APP0–APP15 et COM : on les ignore (EXIF est dans APP1)
-            0xE0..=0xEF | 0xFE => {
+            // APP1–APP15 (EXIF, XMP, IPTC, ICC_PROFILE, Adobe…) et COM : supprimés
+            0xE1..=0xEF | 0xFE => {
                 if pos + 1 >= data.len() {
                     break;
                 }
                 let len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
-                // Conserver APP0 (JFIF) uniquement
-                if marker == 0xE0 {
-                    out.extend_from_slice(&[0xFF, marker]);
-                    out.extend_from_slice(&data[pos..pos + len]);
+                if len < 2 || pos + len > data.len() {
+                    break;
                 }
                 pos += len;
             }
-            // Tous les autres marqueurs utiles (DQT, SOF, DHT…) : conserver
+            // Tous les autres marqueurs essentiels (APP0, DQT, SOF, DHT, DRI…) : conservés
             _ => {
                 if pos + 1 >= data.len() {
                     break;
                 }
                 let len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
+                if len < 2 || pos + len > data.len() {
+                    break;
+                }
                 out.extend_from_slice(&[0xFF, marker]);
                 out.extend_from_slice(&data[pos..pos + len]);
                 pos += len;
@@ -108,13 +109,96 @@ fn strip_exif_jpeg(data: Vec<u8>) -> Vec<u8> {
     out
 }
 
-/// Supprime les métadonnées selon le format.
+/// Supprime tous les chunks de métadonnées PNG (`eXIf`, `tEXt`, `iTXt`, `zTXt`,
+/// `iCCP`, `pHYs`, `tIME`, etc.) en ne conservant que les chunks strictement
+/// nécessaires aux pixels (`IHDR`, `PLTE`, `IDAT`, `IEND`, `tRNS`).
+fn strip_metadata_png(data: Vec<u8>) -> Vec<u8> {
+    const SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if data.len() < 8 || &data[0..8] != SIG {
+        return data;
+    }
+
+    let mut out = Vec::with_capacity(data.len());
+    out.extend_from_slice(SIG);
+    let mut pos = 8usize;
+
+    while pos + 12 <= data.len() {
+        let len = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+        let chunk_type = &data[pos + 4..pos + 8];
+        let total = 12usize.saturating_add(len);
+        if pos + total > data.len() {
+            break;
+        }
+
+        let keep = matches!(chunk_type, b"IHDR" | b"PLTE" | b"IDAT" | b"IEND" | b"tRNS");
+        if keep {
+            out.extend_from_slice(&data[pos..pos + total]);
+        }
+        pos += total;
+
+        if chunk_type == b"IEND" {
+            break;
+        }
+    }
+
+    out
+}
+
+/// Supprime les chunks de métadonnées WebP (`EXIF`, `XMP `, `ICCP`) et nettoie
+/// les drapeaux correspondants dans l'en-tête `VP8X`.
+fn strip_metadata_webp(data: Vec<u8>) -> Vec<u8> {
+    if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"WEBP" {
+        return data;
+    }
+
+    let mut body = Vec::with_capacity(data.len());
+    body.extend_from_slice(b"WEBP");
+    let mut pos = 12usize;
+
+    while pos + 8 <= data.len() {
+        let fourcc = &data[pos..pos + 4];
+        let chunk_size =
+            u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
+                as usize;
+        let padded = chunk_size + (chunk_size % 2);
+        if pos + 8 + padded > data.len() {
+            break;
+        }
+
+        if matches!(fourcc, b"EXIF" | b"XMP " | b"ICCP") {
+            pos += 8 + padded;
+            continue;
+        }
+
+        if fourcc == b"VP8X" && chunk_size >= 1 {
+            body.extend_from_slice(fourcc);
+            body.extend_from_slice(&data[pos + 4..pos + 8]);
+            let mut flags = data[pos + 8];
+            // Effacer les bits ICCP (0x20), EXIF (0x08) et XMP (0x04)
+            flags &= !(0x20 | 0x08 | 0x04);
+            body.push(flags);
+            body.extend_from_slice(&data[pos + 9..pos + 8 + padded]);
+        } else {
+            body.extend_from_slice(&data[pos..pos + 8 + padded]);
+        }
+
+        pos += 8 + padded;
+    }
+
+    let riff_size = body.len() as u32;
+    let mut out = Vec::with_capacity(8 + body.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+/// Supprime toutes les métadonnées selon le format de sortie.
 fn strip_metadata(data: Vec<u8>, format: ExportFormat) -> Vec<u8> {
     match format {
         ExportFormat::Jpeg => strip_exif_jpeg(data),
-        // PNG : on re-encode depuis l'image (imageproc ne copie pas les chunks iTXt/tEXt)
-        // WebP : le codec image n'injecte pas de métadonnées
-        ExportFormat::Png | ExportFormat::WebP => data,
+        ExportFormat::Png => strip_metadata_png(data),
+        ExportFormat::WebP => strip_metadata_webp(data),
     }
 }
 

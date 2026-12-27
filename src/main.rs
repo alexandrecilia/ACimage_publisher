@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod export;
 mod model;
 mod renderer;
@@ -532,8 +534,10 @@ impl eframe::App for AcImageStudioApp {
                     }
                     ui.separator();
                     if ui.button(tr(lang, "🖼  Ouvrir image…", "🖼  Open image…")).clicked() {
-                        if let Some(path) = rfd_open_file("Images", &["png", "jpg", "jpeg", "webp"])
-                        {
+                        if let Some(path) = rfd_open_file(
+                            "Images",
+                            &["png", "jpg", "jpeg", "webp", "heic", "heif"],
+                        ) {
                             self.state.set_active_image(
                                 path,
                                 ctx,
@@ -546,7 +550,10 @@ impl eframe::App for AcImageStudioApp {
                         .button(tr(lang, "➕  Ajouter à la file batch…", "➕  Add to batch queue…"))
                         .clicked()
                     {
-                        for path in rfd_open_files("Images", &["png", "jpg", "jpeg", "webp"]) {
+                        for path in rfd_open_files(
+                            "Images",
+                            &["png", "jpg", "jpeg", "webp", "heic", "heif"],
+                        ) {
                             self.state.batch_queue.push(BatchItem::new(path));
                         }
                         ui.close_menu();
@@ -647,8 +654,8 @@ impl eframe::App for AcImageStudioApp {
                                     Color32::from_rgb(215, 232, 255),
                                     egui::RichText::new(tr(
                                         lang,
-                                        "📥  Zone de dépôt batch : glisser-déposer des images ici (JPEG · PNG · WebP)",
-                                        "📥  Batch drop zone: drag and drop images here (JPEG · PNG · WebP)",
+                                        "📥  Zone de dépôt batch : glisser-déposer des images ici (JPEG · PNG · WebP · HEIC)",
+                                        "📥  Batch drop zone: drag and drop images here (JPEG · PNG · WebP · HEIC)",
                                     ))
                                     .size(14.0),
                                 );
@@ -881,7 +888,10 @@ impl eframe::App for AcImageStudioApp {
                         .unwrap_or("")
                         .to_lowercase();
                     let path_str = path.to_string_lossy().to_string();
-                    let is_img = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp");
+                    let is_img = matches!(
+                        ext.as_str(),
+                        "png" | "jpg" | "jpeg" | "webp" | "heic" | "heif"
+                    );
                     if !is_img {
                         continue;
                     }
@@ -1235,14 +1245,17 @@ impl AcImageStudioApp {
                 egui::Align2::CENTER_CENTER,
                 tr(
                     lang,
-                    "Glisser-déposer une image source ici\nou cliquer pour ouvrir\n(JPEG · PNG · WebP)",
-                    "Drag and drop a source image here\nor click to open\n(JPEG · PNG · WebP)",
+                    "Glisser-déposer une image source ici\nou cliquer pour ouvrir\n(JPEG · PNG · WebP · HEIC)",
+                    "Drag and drop a source image here\nor click to open\n(JPEG · PNG · WebP · HEIC)",
                 ),
                 egui::FontId::proportional(14.5),
                 Color32::from_rgb(220, 235, 255),
             );
             if zone_resp.clicked() {
-                if let Some(path) = rfd_open_file("Images", &["png", "jpg", "jpeg", "webp"]) {
+                if let Some(path) = rfd_open_file(
+                    "Images",
+                    &["png", "jpg", "jpeg", "webp", "heic", "heif"],
+                ) {
                     self.state
                         .set_active_image(path, ctx, tr(lang, "Image chargée.", "Image loaded."));
                 }
