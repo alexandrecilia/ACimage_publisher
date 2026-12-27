@@ -1,0 +1,26 @@
+[package]
+name = "ACimage_publisher"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "ACimage_publisher"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "0.26"
+image = { version = "0.25", features = ["jpeg", "png", "webp"] }
+imageproc = "0.24"
+ab_glyph = "0.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+rayon = "1.10"
+uuid = { version = "1.8", features = ["v4", "serde"] }
+num_cpus = "1.16"
+rfd = "0.14"
+
+[profile.release]
+opt-level = 3
+
+[build-dependencies]
+winres = "0.1"
